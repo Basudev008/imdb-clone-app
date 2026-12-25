@@ -1,153 +1,268 @@
 import * as favourite from "./favourites.js";
 import * as Info from "./movieInfo.js";
+import {
+  ICONS,
+  bindPosterFallbacks,
+  escapeHtml,
+  fetchOmdb,
+  getPosterUrl,
+  hasValue,
+  isFavourite,
+  openMovieDetails,
+  renderSkeletonCards,
+  showToast,
+  toggleFavourite,
+  updateFavCountBadge,
+} from "./utils.js";
+
+updateFavCountBadge();
 
 const searchBox = document.querySelector(".search-box");
-const searchIcon = document.querySelector(".search-icon");
+const searchForm = document.querySelector("#search-form");
+const searchClear = document.querySelector(".search-clear");
 const searchList = document.querySelector(".search-list");
-const movieInfo = document.querySelector(".movie");
-const favouritesList = document.querySelector(".favourites");
-const notification = document.querySelector(".notification");
+const resultsHeader = document.querySelector("#results-header");
+const resultsTitle = document.querySelector("#results-title");
+const resultsMeta = document.querySelector("#results-meta");
+const movieInfoContainer = document.querySelector(".movie");
+const favouritesContainer = document.querySelector(".favourites");
 
-var myLocalStorage = window.localStorage;
-
-// conditional rendering for pages
-if (movieInfo) {
+if (movieInfoContainer) {
   Info.movieInfo();
-} else if (favouritesList) {
+} else if (favouritesContainer) {
   favourite.displayFavouriteList();
 } else {
-  // search array to store results for the search box with limit = 5
-  var searchResult = [];
+  initHomePage();
+}
 
-  searchBox.addEventListener("keyup", () => searchMovies());
-  searchIcon.addEventListener("click", () => searchMovies());
+function initHomePage() {
+  let debounceTimer = null;
+  let activeController = null;
+  let lastQuery = "";
 
-  function searchMovies() {
-    var searchKey = searchBox.value;
-    if (searchKey) {
-      // if length of searchKey >= 3, use search parameter,
-      // else use title parameter
-      if (searchKey.length >= 3) {
-        fetch(
-          `https://www.omdbapi.com/?apikey=604122d2&s=${searchKey}&type=movie`
-        )
-          .then((response) => response.json())
-          .then((data) => {
-            if (data.Response == "True") {
-              searchResult = data.Search;
-              displaySearchResult();
-            } else {
-              searchList.innerHTML = `<h4>${data.Error}</h4>`;
-            }
-          });
-      } else {
-        fetch(`https://www.omdbapi.com/?apikey=604122d2&t=${searchKey}`)
-          .then((response) => response.json())
-          .then((data) => {
-            if (data.Response == "True") {
-              searchResult[0] = data;
-              displaySearchResult();
-            } else {
-              searchList.innerHTML = `<h4>${data.Error}</h4>`;
-            }
-          });
-      }
-    } else {
-      searchList.innerHTML = "";
+  const updateClearButton = () => {
+    if (!searchClear) return;
+    searchClear.classList.toggle("visible", searchBox.value.trim().length > 0);
+  };
+
+  const resetResults = () => {
+    lastQuery = "";
+    if (activeController) {
+      activeController.abort();
+      activeController = null;
     }
-  }
-
-  // displaying the search result
-  function displaySearchResult() {
+    if (resultsHeader) resultsHeader.hidden = true;
     searchList.innerHTML = "";
+  };
 
-    for (let i = 0; i < searchResult.length; i++) {
-      var movieComponent = document.createElement("div");
-      movieComponent.className = "card search-result";
+  const runSearch = async (rawQuery) => {
+    const query = rawQuery.trim();
+    updateClearButton();
 
-      movieComponent.innerHTML = `<div class='movie-card'>
-          <img src='${searchResult[i].Poster}' class='movie-pic'></img>
-          <div class='title'>
-            <h4>${searchResult[i].Title}</h4>
-            </div>
-            <div class='button-column'>
-              <button class='fav-btn${searchResult[i].imdbID} fav-btn'>Add to Favourite</button>  
-                <button class='more-info${searchResult[i].imdbID} more-info'>More Info</button> 
-            </div>
-        </div>`;
-
-      searchList.appendChild(movieComponent);
-
-      var favouritesArray = JSON.parse(myLocalStorage.getItem("favourites"));
-
-      var favBtn = document.querySelector(`.fav-btn${searchResult[i].imdbID}`);
-
-      // if movie is in favourite array, show Add to favourite, else Favourite
-      if (favouritesArray) {
-        if (!favouritesArray.includes(searchResult[i].imdbID)) {
-          favBtn.innerHTML = "<span>Add to favourite</span>";
-        } else {
-          favBtn.innerHTML = "<span>Favourite</span>";
-        }
-      }
-
-      var infoBtn = document.querySelector(
-        `.more-info${searchResult[i].imdbID}`
-      );
-      infoBtn.addEventListener("click", () => {
-        addIdToStorage(searchResult[i].imdbID);
-      });
-
-      favBtn.addEventListener("click", () => {
-        addToFavourite(favBtn, searchResult[i].imdbID);
-        // After adding to favourite, empty the search box
-        searchList.innerHTML = "";
-      });
+    if (!query) {
+      resetResults();
+      return;
     }
-  }
 
-  function addToFavourite(favBtn, id) {
-    var favouritesArray = JSON.parse(myLocalStorage.getItem("favourites"));
-    var favBtn = document.querySelector(`.fav-btn${id}`);
+    if (query === lastQuery && searchList.querySelector(".movie-grid")) {
+      return;
+    }
+    lastQuery = query;
 
-    // if the movie is already present, remove it
-    // else push in the favourites array
-    if (favouritesArray) {
-      if (favouritesArray.includes(id)) {
-        favBtn.innerText = "Add to favourite";
-        favouritesArray.splice(favouritesArray.indexOf(id), 1);
-        notification.innerHTML = "Removed from Favourite";
+    if (activeController) {
+      activeController.abort();
+    }
+    activeController = new AbortController();
+
+    if (resultsHeader) {
+      resultsHeader.hidden = false;
+      resultsTitle.textContent = `Results for "${query}"`;
+      resultsMeta.textContent = "Searching…";
+    }
+    searchList.innerHTML = `<div class="movie-grid">${renderSkeletonCards(8)}</div>`;
+
+    try {
+      const data =
+        query.length >= 3
+          ? await fetchOmdb({ s: query, type: "movie" }, activeController.signal)
+          : await fetchOmdb({ t: query }, activeController.signal);
+
+      if (data.Response === "True") {
+        const results = Array.isArray(data.Search) ? data.Search : [data];
+        renderResults(results, query, data.totalResults);
       } else {
-        favBtn.innerText = "Favourite";
-        favouritesArray.push(id);
-        notification.innerHTML = "Added to Favourite";
+        renderStateMessage(
+          ICONS.search,
+          "No movies found",
+          data.Error || `We couldn't find any movies matching "${query}".`
+        );
+        if (resultsMeta) resultsMeta.textContent = "0 results";
       }
-    } else {
-      var array = [];
-      array.push(id);
-      favouritesArray = array;
-      notification.innerHTML = "Added to Favourite";
+    } catch (error) {
+      if (error.name === "AbortError") return;
+      renderStateMessage(
+        ICONS.alert,
+        "Something went wrong",
+        "Unable to reach the movie database right now. Please try again."
+      );
+      if (resultsMeta) resultsMeta.textContent = "Error";
+    }
+  };
+
+  const renderStateMessage = (icon, title, message) => {
+    searchList.innerHTML = `
+      <div class="state-panel">
+        <div class="state-icon">${icon}</div>
+        <h3 class="state-title">${escapeHtml(title)}</h3>
+        <p class="state-text">${escapeHtml(message)}</p>
+      </div>
+    `;
+  };
+
+  const updateFavButtonState = (btn, saved) => {
+    btn.classList.toggle("is-saved", saved);
+    btn.setAttribute("aria-pressed", String(saved));
+    btn.innerHTML = `${saved ? ICONS.starFilled : ICONS.starOutline}<span>${
+      saved ? "Saved" : "Favourite"
+    }</span>`;
+  };
+
+  const renderResults = (movies, query, totalResults) => {
+    if (resultsHeader) {
+      resultsHeader.hidden = false;
+      resultsTitle.textContent = `Results for "${query}"`;
+      const total = Number(totalResults);
+      if (Number.isFinite(total) && total > movies.length) {
+        resultsMeta.textContent = `Showing ${movies.length} of ${total.toLocaleString()}`;
+      } else {
+        resultsMeta.textContent = `${movies.length} ${
+          movies.length === 1 ? "result" : "results"
+        }`;
+      }
     }
 
-    setTimeout(() => {
-      notification.innerHTML = "";
-    }, 2000);
-    myLocalStorage.setItem("favourites", JSON.stringify(favouritesArray));
-    searchBox.value = "";
-  }
+    const grid = document.createElement("div");
+    grid.className = "movie-grid";
 
-  // function to add id of movie clicked for more info
-  function addIdToStorage(id) {
-    myLocalStorage.setItem("movieId", `${id}`);
-    window.location.assign("movieInfo.html");
-    searchBox.value = "";
-  }
+    movies.forEach((movie, index) => {
+      const id = movie.imdbID;
+      const saved = isFavourite(id);
+      const poster = getPosterUrl(movie.Poster);
+      const year = hasValue(movie.Year) ? movie.Year : "—";
+      const type = hasValue(movie.Type) ? movie.Type : "movie";
+      const ratingBadge = hasValue(movie.imdbRating)
+        ? `<span class="badge badge-gold">${ICONS.starFilled}${escapeHtml(
+            movie.imdbRating
+          )}</span>`
+        : "";
 
-  // on clicking outside of search list, list disappears
-  document.addEventListener("click", (e) => {
-    if (!searchList.contains(e.target)) {
-      searchList.innerHTML = "";
-      searchBox.value = "";
+      const card = document.createElement("article");
+      card.className = "movie-card";
+      card.style.animationDelay = `${Math.min(index * 35, 280)}ms`;
+      card.innerHTML = `
+        <button type="button" class="poster-link" data-open="${escapeHtml(
+          id
+        )}" aria-label="View details for ${escapeHtml(movie.Title)}">
+          <img
+            src="${escapeHtml(poster)}"
+            alt="${escapeHtml(movie.Title)} poster"
+            class="movie-poster"
+            loading="lazy"
+            data-poster-fallback
+          />
+          <div class="poster-badges">
+            <span class="badge badge-dark">${escapeHtml(type)}</span>
+            ${ratingBadge}
+          </div>
+        </button>
+        <div class="card-body">
+          <button type="button" class="card-title-btn" data-open="${escapeHtml(
+            id
+          )}">${escapeHtml(movie.Title)}</button>
+          <div class="card-meta">
+            <span>${escapeHtml(year)}</span>
+          </div>
+          <div class="card-actions">
+            <button type="button" class="btn btn-fav ${
+              saved ? "is-saved" : ""
+            }" data-fav="${escapeHtml(id)}" aria-pressed="${saved}">
+              ${saved ? ICONS.starFilled : ICONS.starOutline}
+              <span>${saved ? "Saved" : "Favourite"}</span>
+            </button>
+            <button type="button" class="btn btn-secondary btn-icon" data-open="${escapeHtml(
+              id
+            )}" title="More info" aria-label="More info about ${escapeHtml(
+        movie.Title
+      )}">
+              ${ICONS.info}
+            </button>
+          </div>
+        </div>
+      `;
+
+      grid.appendChild(card);
+    });
+
+    searchList.innerHTML = "";
+    searchList.appendChild(grid);
+    bindPosterFallbacks(grid);
+
+    grid.addEventListener("click", (event) => {
+      const openTarget = event.target.closest("[data-open]");
+      if (openTarget) {
+        openMovieDetails(openTarget.dataset.open);
+        return;
+      }
+
+      const favTarget = event.target.closest("[data-fav]");
+      if (favTarget) {
+        const movieId = favTarget.dataset.fav;
+        const added = toggleFavourite(movieId);
+        updateFavButtonState(favTarget, added);
+        showToast(
+          added ? "Added to favourites" : "Removed from favourites",
+          added ? "success" : "removed"
+        );
+      }
+    });
+  };
+
+  searchBox.addEventListener("input", () => {
+    updateClearButton();
+    window.clearTimeout(debounceTimer);
+    if (!searchBox.value.trim()) {
+      resetResults();
+      return;
     }
+    debounceTimer = window.setTimeout(() => runSearch(searchBox.value), 350);
   });
+
+  if (searchForm) {
+    searchForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      window.clearTimeout(debounceTimer);
+      runSearch(searchBox.value);
+    });
+  }
+
+  if (searchClear) {
+    searchClear.addEventListener("click", () => {
+      searchBox.value = "";
+      updateClearButton();
+      resetResults();
+      searchBox.focus();
+    });
+  }
+
+  document.querySelectorAll(".chip[data-query]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const query = chip.dataset.query || "";
+      searchBox.value = query;
+      updateClearButton();
+      window.clearTimeout(debounceTimer);
+      runSearch(query);
+    });
+  });
+
+  updateClearButton();
 }
